@@ -59,6 +59,23 @@ fn rocm_f32_mm_selection() {
         let plan = lower(&g, 0, &[(Rows, m)], &q4_dev).unwrap();
         assert_eq!(plan.steps[0].kernel.name(), want, "q4_0 m={m}");
     }
+    let bf16 = named("bf16").unwrap();
+    let bf16_dev = rocm_dev().pinned(Pins::all(bf16));
+    for (m, n, k, want) in [
+        (1u64, 6144u64, 2560u64, "rocm_gemv_bf16"),
+        (4, 2560, 6144, "rocm_mm_bf16_sk"),
+        (8, 2560, 6144, "rocm_mm_bf16_sk"),
+    ] {
+        let g = linear(&[Dim::bounded(Rows, m)], k, n);
+        let rep = explain(&g, 0, &[(Rows, m)], &bf16_dev).unwrap();
+        assert!(
+            !rep.has_fallbacks(),
+            "bf16 m={m} n={n} k={k}: {}",
+            rep.format(5)
+        );
+        let plan = lower(&g, 0, &[(Rows, m)], &bf16_dev).unwrap();
+        assert_eq!(plan.steps[0].kernel.name(), want, "bf16 m={m} n={n} k={k}");
+    }
 }
 
 #[test]
