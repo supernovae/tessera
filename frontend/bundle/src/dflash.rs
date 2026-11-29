@@ -850,15 +850,23 @@ pub fn load(
     manifest: Option<&str>,
 ) -> Result<DFlash> {
     let spec = target_spec(target_dir, overrides)?;
-    let melded = open_melded(draft_dir)?;
+    let df2p = crate::df2p::open_df2p(draft_dir)?;
+    let melded = match &df2p {
+        Some(_) => None,
+        None => open_melded(draft_dir)?,
+    };
     let target_offer = offer(target_dir, manifest)?;
     let draft_over = overrides.under("draft");
-    let mut config = match &melded {
-        Some(file) => {
+    let mut config = match (&df2p, &melded) {
+        (Some(pack), _) => {
+            let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
+            pack.config(target_dir, &spec, has_en, [slots, context])?
+        }
+        (None, Some(file)) => {
             let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
             melded_config(file, &spec, has_en, [slots, context])?
         }
-        None => draft_over.config(draft_dir, |k| Config::read(k, &spec, slots, context))?,
+        (None, None) => draft_over.config(draft_dir, |k| Config::read(k, &spec, slots, context))?,
     };
     let draft_ctx = draft_context(context, config.sliding_window);
     config.stack.max_context = draft_ctx;
@@ -873,9 +881,10 @@ pub fn load(
         &tap_layers,
     )
     .map_err(|e| crate::names::context(e, "target", None))?;
-    let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match melded {
-        Some(file) => (false, Box::new(MeldedOffer::new(file)?)),
-        None => (exlr8::is_release(draft_dir), offer(draft_dir, None)?),
+    let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match (df2p, melded) {
+        (Some(pack), _) => (false, Box::new(pack)),
+        (None, Some(file)) => (false, Box::new(MeldedOffer::new(file)?)),
+        (None, None) => (exlr8::is_release(draft_dir), offer(draft_dir, None)?),
     };
     let draft_slices = draft_offer.slices();
     let graph = match (draft_exlr8, has_norms(&draft_slices)) {

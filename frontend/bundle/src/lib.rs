@@ -2,6 +2,7 @@
 
 mod arch;
 mod decoder;
+mod df2p;
 pub mod dflash;
 #[cfg(test)]
 mod dflash_test;
