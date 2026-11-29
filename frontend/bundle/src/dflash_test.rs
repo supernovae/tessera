@@ -1,4 +1,7 @@
-use crate::dflash::{Overlay, draft_pins, extra_rules, has_norms};
+use crate::dflash::{
+    MeldedOffer, Overlay, decode_q4_block_bf16, draft_pins, extra_rules, has_norms,
+    melded_config_json, open_melded, repack_q4_block, shared_rules,
+};
 use crate::names;
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
 use tessera_engine::block::{INT2_G32, INT4_G32};
@@ -6,8 +9,9 @@ use tessera_engine::dflash::{
     Config, DraftQuant, TargetSpec, default_layers, stepper, stepper_rotated,
 };
 use tessera_engine::keys::{Keys, Offered};
+use tessera_engine::storage::Form;
 use tessera_engine::trellis::{Codebook, form_for};
-use tessera_engine::{Norm, PathSeg};
+use tessera_engine::{Bf16, F16, Norm, PathSeg};
 
 struct Mock(Vec<Slice>);
 
@@ -354,4 +358,160 @@ fn sliding_context_cap() {
     assert_eq!(crate::dflash::draft_context(1_048_576, Some(2048)), 65_536);
     assert_eq!(crate::dflash::draft_context(4096, Some(2048)), 4096);
     assert_eq!(crate::dflash::draft_context(1_048_576, None), 1_048_576);
+}
+
+#[test]
+fn melded_q4_repack() {
+    let qs: [u8; 16] =
+        std::array::from_fn(|i| (((i * 5 + 1) % 16) | (((i * 7 + 3) % 16) << 4)) as u8);
+    for scale in [0.25f32, -0.5, 0.0, 0.0625] {
+        let sc = F16::from(scale).0.to_le_bytes();
+        let (mut int4, mut bf16) = ([0u8; 18], [0u8; 64]);
+        repack_q4_block(&qs, sc, &mut int4);
+        decode_q4_block_bf16(&qs, sc, &mut bf16);
+        let sf = f32::from(F16(u16::from_le_bytes(sc)));
+        for i in 0..16 {
+            let (lo, hi) = (
+                ((qs[i] & 0x0F) as i32 - 8) as f32 * sf,
+                ((qs[i] >> 4) as i32 - 8) as f32 * sf,
+            );
+            assert_eq!(INT4_G32.unpack(&int4, i).to_bits(), lo.to_bits());
+            assert_eq!(INT4_G32.unpack(&int4, 16 + i).to_bits(), hi.to_bits());
+            assert_eq!(
+                u16::from_le_bytes([bf16[2 * i], bf16[2 * i + 1]]),
+                Bf16::from(lo).0
+            );
+            assert_eq!(
+                u16::from_le_bytes([bf16[32 + 2 * i], bf16[33 + 2 * i]]),
+                Bf16::from(hi).0
+            );
+        }
+    }
+}
+
+#[test]
+fn melded_offer_overlay() {
+    let dir = tessera_testkit::scratch(&format!("dflash-melded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("dflash2-melded.safetensors");
+    let mut ts: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, r, c) in [
+        ("fc.weight", 64, 192),
+        ("candidate_selector.hidden_projection.weight", 32, 64),
+        ("candidate_selector.predecessor_codebook", 200, 32),
+        ("candidate_selector.successor_codebook", 200, 32),
+        ("layers.0.self_attn.q_proj.weight", 64, 64),
+        ("layers.0.self_attn.k_proj.weight", 32, 64),
+        ("layers.0.self_attn.v_proj.weight", 32, 64),
+        ("layers.0.self_attn.o_proj.weight", 64, 64),
+        ("layers.0.mlp.gate_proj.weight", 128, 64),
+        ("layers.0.mlp.up_proj.weight", 128, 64),
+        ("layers.0.mlp.down_proj.weight", 64, 128),
+        ("layers.0.attention_conv.kernel_projection.weight", 16, 64),
+        ("layers.0.mlp_conv.kernel_projection.weight", 16, 64),
+    ] {
+        let qs = (0..r * (c / 2))
+            .map(|i| ((i & 0x0F) | (((i * 3) & 0x0F) << 4)) as u8)
+            .collect();
+        let sc = (0..r * (c / 32))
+            .flat_map(|i| F16::from(0.125f32 * ((i % 4) + 1) as f32).0.to_le_bytes())
+            .collect();
+        ts.push((format!("{name}.qs"), "U8", vec![r, c / 2], qs));
+        ts.push((format!("{name}.sc"), "F16", vec![r, c / 32], sc));
+    }
+    for (name, shape) in [
+        ("hidden_norm.weight", &[64usize][..]),
+        ("norm.weight", &[64]),
+        ("layers.0.input_layernorm.weight", &[64]),
+        ("layers.0.post_attention_layernorm.weight", &[64]),
+        ("layers.0.self_attn.q_norm.weight", &[16]),
+        ("layers.0.self_attn.k_norm.weight", &[16]),
+        ("layers.0.attention_conv.base_kernel", &[2, 2, 64]),
+        ("layers.0.mlp_conv.base_kernel", &[2, 2, 64]),
+    ] {
+        let n: usize = shape.iter().product();
+        let raw = (0..n)
+            .flat_map(|i| (0.5f32 + i as f32 * 0.01).to_le_bytes())
+            .collect();
+        ts.push((name.into(), "F32", shape.to_vec(), raw));
+    }
+    let meta = serde_json::json!({"format": "gr8-ink2-dflash2-melded-v1", "target_layer_ids": "[1,5,8]", "valid_vocab": "200"});
+    let mut hdr = serde_json::Map::from_iter([("__metadata__".into(), meta)]);
+    let mut body = Vec::new();
+    for (name, dtype, shape, raw) in &ts {
+        let s = body.len();
+        body.extend_from_slice(raw);
+        let entry =
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [s, body.len()]});
+        hdr.insert(name.clone(), entry);
+    }
+    let hb = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
+    raw.extend_from_slice(&hb);
+    raw.extend_from_slice(&body);
+    std::fs::write(&path, raw).unwrap();
+
+    let f_direct = open_melded(&path).unwrap().expect("direct");
+    let f_dir = open_melded(&dir).unwrap().expect("dir");
+    let target = TargetSpec {
+        vocab: 256,
+        hidden: 64,
+        layers: 8,
+        tied: false,
+    };
+    let json = melded_config_json(&f_direct, &target, true).unwrap();
+    let melded = MeldedOffer::new(f_dir).unwrap();
+    let ms = melded.slices();
+    let fc_full = melded.packed("fc.weight").unwrap();
+    assert_eq!(
+        melded.packed_axis("fc.weight", 0, (4, 8)).unwrap(),
+        fc_full[4 * 108..12 * 108]
+    );
+    assert_eq!(
+        &melded.packed_axis("fc.weight", 1, (32, 64)).unwrap()[0..36],
+        &fc_full[18..54]
+    );
+
+    let tgt = Mock(vec![
+        sl("model.llm.embed.weight", &[256, 64]),
+        sl("model.llm.embed_norm.weight", &[64]),
+        sl("model.llm.norm.weight", &[64]),
+        sl("model.llm.unembed.weight", &[256, 64]),
+        sl("model.visual.backbone.embeddings.class_embedding", &[64]),
+    ]);
+    let ov = Overlay::new(&melded, &tgt);
+    let ovs = ov.slices();
+    assert!(
+        !ovs.iter()
+            .any(|s| s.name == "model.llm.norm.weight" || s.name.contains("visual"))
+    );
+
+    let offered = Offered::value("melded", json);
+    let mut keys = Keys::new(std::slice::from_ref(&offered));
+    let cfg = Config::read(&mut keys, &target, 1, 64);
+    keys.finish().unwrap();
+    assert!(cfg.embed_norm && cfg.softcap_after_correction && cfg.valid_vocab == Some(200));
+    assert_eq!(cfg.tap_layers(), vec![2, 6, 9]);
+    let g = stepper::<Norm>(&cfg);
+    let mut rules = extra_rules(&cfg, &ms);
+    rules.extend(shared_rules(&ovs));
+    let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&rules], cfg.quant).unwrap();
+    let form = |dot: &str| {
+        g.weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == dot)
+            .map(|w| pins.form(&w.path).name())
+    };
+    for (dot, want) in [
+        ("embed", "bf16"),
+        ("embed_norm", "bf16"),
+        ("head", "bf16"),
+        ("fc", "int4_g32"),
+        ("layers.0.q", "int4_g32"),
+        ("candidate_selector.predecessor_codebook", "bf16"),
+    ] {
+        assert_eq!(form(dot), Some(want), "{dot}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

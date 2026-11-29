@@ -23,7 +23,7 @@ pub static ENTRY: Entry = Entry {
     task: "generate",
     pick: Pick::Given(&["--draft"]),
     flags: &[
-        Flag::text("--draft", "<dir>"),
+        Flag::text("--draft", "<path>"),
         ADAPTIVE,
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
@@ -370,7 +370,11 @@ pub(super) fn fine_conf(sl: SpecLen) -> SpecLen {
 /// Loads a target and DFlash drafter, then answers requests.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
-    let draft_dir = std::path::Path::new(load.given("--draft").unwrap_or_default());
+    let draft_arg = load.given("--draft").unwrap_or_default();
+    let draft_dir = match draft_arg {
+        "auto" => o.model.as_path(),
+        other => std::path::Path::new(other),
+    };
     let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
